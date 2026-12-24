@@ -39,14 +39,37 @@ class DgePay
      */
     public function __construct(array $config)
     {
-        $this->clientId     = $config['client_id'] ?? '';
-        $this->clientSecret = $config['client_secret'] ?? '';
-        $this->apiKey       = $config['client_api_key'] ?? '';
-        $this->baseUrl      = rtrim($config['base_url'] ?? 'https://apiv2.dgepay.net/dipon/v3', '/');
-
-        if (empty($this->clientId) || empty($this->clientSecret) || empty($this->apiKey)) {
-            throw new \InvalidArgumentException('DGePay: client_id, client_secret, and client_api_key are required.');
+        // Config values may be null (e.g. unset Laravel env vars). Validate
+        // types explicitly so callers get a clear InvalidArgumentException
+        // instead of a TypeError from the typed properties.
+        $required = ['client_id', 'client_secret', 'client_api_key'];
+        $missing  = [];
+        foreach ($required as $key) {
+            if (! isset($config[$key]) || ! is_string($config[$key]) || trim($config[$key]) === '') {
+                $missing[] = $key;
+            }
         }
+        if ($missing !== []) {
+            throw new \InvalidArgumentException(
+                'DGePay: missing or empty required config value(s): ' . implode(', ', $missing) . '.'
+            );
+        }
+
+        $this->clientId     = trim($config['client_id']);
+        $this->clientSecret = $config['client_secret'];
+        $this->apiKey       = $config['client_api_key'];
+
+        $baseUrl = $config['base_url'] ?? 'https://apiv2.dgepay.net/dipon/v3';
+        if (! is_string($baseUrl) || trim($baseUrl) === '') {
+            throw new \InvalidArgumentException('DGePay: base_url must be a non-empty https URL.');
+        }
+        $baseUrl = rtrim(trim($baseUrl), '/');
+        $parts   = parse_url($baseUrl);
+        // Credentials are sent to this URL, so plain http is never acceptable.
+        if ($parts === false || ($parts['scheme'] ?? '') !== 'https' || empty($parts['host'])) {
+            throw new \InvalidArgumentException('DGePay: base_url must be a valid https URL.');
+        }
+        $this->baseUrl = $baseUrl;
     }
 
     /**
@@ -92,18 +115,19 @@ class DgePay
 
             $data = json_decode($response['body'], true) ?? [];
 
-            if ($response['http_code'] < 200 || $response['http_code'] >= 300 || empty($data['data']['access_token'])) {
-                $this->log('warning', 'Authentication failed', ['status' => $response['http_code'], 'body' => $data]);
-                return ['success' => false, 'message' => $data['error'][0] ?? 'DGePay authentication failed.'];
+            $token = $data['data']['access_token'] ?? null;
+            if ($response['http_code'] < 200 || $response['http_code'] >= 300 || ! is_string($token) || $token === '') {
+                $this->log('warning', 'Authentication failed', ['status' => $response['http_code']]);
+                return ['success' => false, 'message' => $this->extractErrorMessage($data, 'DGePay authentication failed.')];
             }
 
             return [
                 'success'      => true,
-                'access_token' => $data['data']['access_token'],
+                'access_token' => $token,
             ];
         } catch (\Throwable $e) {
             $this->log('error', 'Authentication exception', ['error' => $e->getMessage()]);
-            return ['success' => false, 'message' => 'Could not connect to DGePay: ' . $e->getMessage()];
+            return ['success' => false, 'message' => 'Could not connect to DGePay.'];
         }
     }
 
@@ -134,6 +158,11 @@ class DgePay
      */
     public function initiatePayment(array $paymentData): array
     {
+        $validationError = $this->validateInitiateData($paymentData);
+        if ($validationError !== null) {
+            return ['success' => false, 'message' => $validationError];
+        }
+
         try {
             $auth = $this->authenticate();
             if (! $auth['success']) {
@@ -141,13 +170,13 @@ class DgePay
             }
 
             $payload = [
-                'amount'                => (float) ($paymentData['amount'] ?? 0),
+                'amount'                => (float) $paymentData['amount'],
                 'customer_token'        => $paymentData['customer_token'] ?? null,
                 'note'                  => $paymentData['description'] ?? 'Payment',
                 'payee_information'     => $paymentData['payee_information'] ?? null,
                 'payment_method'        => $paymentData['payment_method'] ?? null,
-                'redirect_url'          => $paymentData['redirectUrl'],
-                'unique_txn_id'         => $paymentData['orderId'],
+                'redirect_url'          => trim((string) $paymentData['redirectUrl']),
+                'unique_txn_id'         => trim((string) $paymentData['orderId']),
                 'meta_data'             => $paymentData['meta_data'] ?? null,
                 'unique_user_reference' => $paymentData['unique_user_reference'] ?? null,
             ];
@@ -167,22 +196,23 @@ class DgePay
 
             $data = json_decode($response['body'], true) ?? [];
 
-            if ($response['http_code'] < 200 || $response['http_code'] >= 300 || empty($data['data']['webview_url'])) {
-                $this->log('warning', 'Initiate payment failed', ['status' => $response['http_code'], 'body' => $data]);
+            $webviewUrl = $data['data']['webview_url'] ?? null;
+            if ($response['http_code'] < 200 || $response['http_code'] >= 300 || ! is_string($webviewUrl) || $webviewUrl === '') {
+                $this->log('warning', 'Initiate payment failed', ['status' => $response['http_code']]);
                 return [
                     'success' => false,
-                    'message' => $data['error'][0] ?? $data['message'] ?? 'Failed to initiate DGePay payment.',
+                    'message' => $this->extractErrorMessage($data, 'Failed to initiate DGePay payment.'),
                 ];
             }
 
             return [
                 'success'        => true,
-                'payment_url'    => $data['data']['webview_url'],
-                'transaction_id' => $data['data']['unique_txn_id'] ?? $paymentData['orderId'],
+                'payment_url'    => $webviewUrl,
+                'transaction_id' => $data['data']['unique_txn_id'] ?? trim((string) $paymentData['orderId']),
             ];
         } catch (\Throwable $e) {
             $this->log('error', 'Initiate payment exception', ['error' => $e->getMessage()]);
-            return ['success' => false, 'message' => 'Could not connect to DGePay: ' . $e->getMessage()];
+            return ['success' => false, 'message' => 'Could not connect to DGePay.'];
         }
     }
 
@@ -210,6 +240,11 @@ class DgePay
      */
     public function getTransactionStatus(string $uniqueTxnId): array
     {
+        if (trim($uniqueTxnId) === '') {
+            return ['success' => false, 'message' => 'DGePay: unique_txn_id is required.'];
+        }
+        $uniqueTxnId = trim($uniqueTxnId);
+
         try {
             $auth = $this->authenticate();
             if (! $auth['success']) {
@@ -233,18 +268,145 @@ class DgePay
             $data = json_decode($response['body'], true) ?? [];
 
             if ($response['http_code'] < 200 || $response['http_code'] >= 300) {
-                $this->log('warning', 'Status check failed', ['unique_txn_id' => $uniqueTxnId, 'body' => $data]);
+                $this->log('warning', 'Status check failed', ['unique_txn_id' => $uniqueTxnId, 'status' => $response['http_code']]);
                 return [
                     'success' => false,
-                    'message' => $data['message'] ?? 'Failed to check payment status.',
+                    'message' => $this->extractErrorMessage($data, 'Failed to check payment status.'),
                 ];
             }
 
-            return ['success' => true, 'data' => $data['data'] ?? $data];
+            // A bare 2xx is not proof of anything: only report success when
+            // the payload actually carries a transaction status.
+            $payload = is_array($data['data'] ?? null) ? $data['data'] : $data;
+            if (! is_array($payload) || ! isset($payload['status_code']) || ! is_scalar($payload['status_code'])) {
+                $this->log('warning', 'Status check returned unexpected payload', [
+                    'unique_txn_id' => $uniqueTxnId,
+                    'status'        => $response['http_code'],
+                ]);
+                return [
+                    'success' => false,
+                    'message' => $this->extractErrorMessage($data, 'DGePay returned an unexpected status response.'),
+                ];
+            }
+
+            return ['success' => true, 'data' => $payload];
         } catch (\Throwable $e) {
             $this->log('error', 'Status check exception', ['error' => $e->getMessage()]);
-            return ['success' => false, 'message' => 'Could not connect to DGePay: ' . $e->getMessage()];
+            return ['success' => false, 'message' => 'Could not connect to DGePay.'];
         }
+    }
+
+    /**
+     * Verify a payment server-to-server before crediting an order.
+     *
+     * This encapsulates the checks every callback handler must run: the
+     * browser callback (encrypted or plain) is unauthenticated, so success
+     * may only be credited when DGePay's API confirms it. A payment is
+     * verified only when ALL of the following hold:
+     *   - getTransactionStatus() succeeds,
+     *   - the verified status_code is a success status,
+     *   - the verified unique_txn_id matches $uniqueTxnId, and
+     *   - the verified amount equals $expectedAmount (compared in minor
+     *     units / paisa, so float representation cannot cause a mismatch).
+     *
+     * If $expectedCurrency is given, the verified payload must also carry a
+     * matching currency; if the gateway response has no currency field the
+     * payment is reported unverified (reason "currency_unverifiable")
+     * rather than silently skipping the check.
+     *
+     * Only branch on 'verified' === true to credit an order, and record
+     * only the verified 'data' (txn_number, payment_method, amount) — never
+     * callback parameters.
+     *
+     * @param string          $uniqueTxnId      The unique_txn_id you stored for the order.
+     * @param float|int|string $expectedAmount  The amount YOU stored for that order.
+     * @param string|null     $expectedCurrency Optional currency code (e.g. "BDT").
+     *
+     * @return array{verified: bool, reason: string, message: string, data: array|null}
+     *         reason is one of: verified, gateway_error, status_not_success,
+     *         txn_mismatch, amount_mismatch, currency_mismatch,
+     *         currency_unverifiable.
+     *
+     * @throws \InvalidArgumentException On empty txn id or non-positive expected amount
+     *                                   (programmer error; fails closed).
+     */
+    public function verifyPayment(string $uniqueTxnId, float|int|string $expectedAmount, ?string $expectedCurrency = null): array
+    {
+        if (trim($uniqueTxnId) === '') {
+            throw new \InvalidArgumentException('DGePay: unique_txn_id is required to verify a payment.');
+        }
+        $expectedMinor = self::toMinorUnits($expectedAmount);
+        if ($expectedMinor === null || $expectedMinor <= 0) {
+            throw new \InvalidArgumentException('DGePay: expected amount must be a positive number.');
+        }
+        $uniqueTxnId = trim($uniqueTxnId);
+
+        $status = $this->getTransactionStatus($uniqueTxnId);
+        if (($status['success'] ?? false) !== true || ! is_array($status['data'] ?? null)) {
+            return [
+                'verified' => false,
+                'reason'   => 'gateway_error',
+                'message'  => is_string($status['message'] ?? null) ? $status['message'] : 'Could not verify payment with DGePay.',
+                'data'     => null,
+            ];
+        }
+
+        $verified = $status['data'];
+
+        if (! self::isSuccessStatus((string) ($verified['status_code'] ?? ''))) {
+            return [
+                'verified' => false,
+                'reason'   => 'status_not_success',
+                'message'  => 'DGePay did not confirm a successful payment.',
+                'data'     => $verified,
+            ];
+        }
+
+        if ((string) ($verified['unique_txn_id'] ?? '') !== $uniqueTxnId) {
+            return [
+                'verified' => false,
+                'reason'   => 'txn_mismatch',
+                'message'  => 'Verified unique_txn_id does not match the order.',
+                'data'     => $verified,
+            ];
+        }
+
+        $verifiedMinor = self::toMinorUnits($verified['amount'] ?? null);
+        if ($verifiedMinor === null || $verifiedMinor !== $expectedMinor) {
+            return [
+                'verified' => false,
+                'reason'   => 'amount_mismatch',
+                'message'  => 'Verified amount does not match the stored order amount.',
+                'data'     => $verified,
+            ];
+        }
+
+        if ($expectedCurrency !== null && trim($expectedCurrency) !== '') {
+            $verifiedCurrency = $verified['currency'] ?? null;
+            if (! is_string($verifiedCurrency) || $verifiedCurrency === '') {
+                return [
+                    'verified' => false,
+                    'reason'   => 'currency_unverifiable',
+                    'message'  => 'DGePay status response carries no currency to verify against.',
+                    'data'     => $verified,
+                ];
+            }
+            if (strcasecmp($verifiedCurrency, trim($expectedCurrency)) !== 0) {
+                return [
+                    'verified' => false,
+                    'reason'   => 'currency_mismatch',
+                    'message'  => 'Verified currency does not match the expected currency.',
+                    'data'     => $verified,
+                ];
+            }
+        }
+
+        return [
+            'verified' => true,
+            'reason'   => 'verified',
+            'message'  => 'Payment verified with DGePay.',
+            'data'     => $verified,
+        ];
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -295,8 +457,7 @@ class DgePay
 
             if ($decrypted === false || $decrypted === null) {
                 $this->log('warning', 'Callback decryption failed', [
-                    'data_length'  => strlen($encryptedData),
-                    'data_preview' => substr($encryptedData, 0, 80),
+                    'data_length' => strlen($encryptedData),
                 ]);
                 return null;
             }
@@ -320,14 +481,14 @@ class DgePay
      * customer's browser, and a plain (non-encrypted) query-param callback
      * is not signed, so anyone can construct one that reports success.
      *
-     * Before crediting an order, marking it paid, or granting access, you MUST
-     * confirm the payment server-to-server with getTransactionStatus() and check:
-     *   - the returned 'success' is true,
-     *   - DgePay::isSuccessStatus() on the returned data['status_code'],
-     *   - data['unique_txn_id'] matches your order, and
-     *   - data['amount'] matches the amount you stored for that order.
-     * Record only the verified response data (txn_number, payment_method,
-     * amount), not the values returned here.
+     * In particular 'is_success' is UNAUTHENTICATED: anyone can construct a
+     * plain callback that sets it. Before crediting an order, marking it
+     * paid, or granting access, you MUST confirm the payment
+     * server-to-server with verifyPayment($uniqueTxnId, $storedAmount),
+     * which checks the status, unique_txn_id, and amount for you, and only
+     * proceed when it returns 'verified' === true. Record only the verified
+     * response data (txn_number, payment_method, amount), not the values
+     * returned here.
      *
      * Use 'is_success' only to decide whether to run that verification.
      *
@@ -347,30 +508,34 @@ class DgePay
      */
     public function parseCallbackResult(array $params): array
     {
-        $statusCode = (string) ($params['status_code'] ?? '');
-        $status     = (string) ($params['status'] ?? '');
-        $message    = (string) ($params['message'] ?? '');
+        $statusCode = self::scalarToString($params['status_code'] ?? '');
+        $status     = self::scalarToString($params['status'] ?? '');
+        $message    = self::scalarToString($params['message'] ?? '');
 
-        $isSuccess = ($params['unique_txn_id'] ?? '') !== '' && (
+        $isSuccess = self::scalarToString($params['unique_txn_id'] ?? '') !== '' && (
             $statusCode === '3'
             || in_array($status, ['1', 'success', 'completed', 'COMPLETED'], true)
         );
 
-        $isCancelled = $statusCode === '8'
+        // Success and cancelled are mutually exclusive; a claimed success
+        // still has to pass verifyPayment() before it means anything.
+        $isCancelled = ! $isSuccess && (
+            $statusCode === '8'
             || in_array($status, ['cancel', 'cancelled'], true)
-            || stripos($message, 'cancel') !== false;
+            || stripos($message, 'cancel') !== false
+        );
 
         return [
             'is_success'     => $isSuccess,
             'is_cancelled'   => $isCancelled,
-            'unique_txn_id'  => (string) ($params['unique_txn_id'] ?? ''),
-            'txn_number'     => (string) ($params['txn_number'] ?? ''),
-            'txn_id'         => (string) ($params['txn_id'] ?? ''),
+            'unique_txn_id'  => self::scalarToString($params['unique_txn_id'] ?? ''),
+            'txn_number'     => self::scalarToString($params['txn_number'] ?? ''),
+            'txn_id'         => self::scalarToString($params['txn_id'] ?? ''),
             'message'        => $message,
             'status_code'    => $statusCode,
-            'payment_method' => (string) ($params['payment_method'] ?? ''),
+            'payment_method' => self::scalarToString($params['payment_method'] ?? ''),
             'amount'         => $params['amount'] ?? null,
-            'metadata'       => $params['metadata'] ?? [],
+            'metadata'       => is_array($params['metadata'] ?? null) ? $params['metadata'] : [],
         ];
     }
 
@@ -392,6 +557,14 @@ class DgePay
      * Number handling:
      * - Integers and floats are formatted as "X.0" (one decimal place)
      * - String values that look like numbers ("+88...", phone numbers) are NOT converted
+     *
+     * KNOWN LIMITATION (gateway-mandated, do not "fix" unilaterally): the
+     * one-decimal number formatting means amounts differing below 0.1
+     * (e.g. 100.51 vs 100.54) sign identically, and delimiter-free
+     * concatenation can collide across fields. This follows the DGePay API
+     * documentation as implemented; changing it would break gateway
+     * verification. It is one more reason crediting must rely on
+     * verifyPayment()'s amount check, not on the signature alone.
      *
      * @param array $data The payload parameters.
      * @return string Base64-encoded HMAC-SHA256 signature.
@@ -449,7 +622,14 @@ class DgePay
     public function encryptPayload(array $data): string
     {
         $json = json_encode($data);
-        return openssl_encrypt($json, 'AES-128-ECB', $this->clientSecret, 0);
+        if ($json === false) {
+            throw new \RuntimeException('DGePay: failed to JSON-encode payload: ' . json_last_error_msg());
+        }
+        $encrypted = openssl_encrypt($json, 'AES-128-ECB', $this->clientSecret, 0);
+        if ($encrypted === false) {
+            throw new \RuntimeException('DGePay: failed to encrypt payload.');
+        }
+        return $encrypted;
     }
 
     /**
@@ -470,15 +650,20 @@ class DgePay
     /**
      * Generate a unique transaction/invoice ID.
      *
-     * Format: DG + YmdHis + 3 random digits
-     * Example: DG20260317112339128
+     * Format: DG + YmdHis + 16 hex chars (64 bits of randomness)
+     * Example: DG20260317112339a1b2c3d4e5f60718
+     *
+     * The random suffix is deliberately large: transaction IDs appear in
+     * browser callbacks, so they must not be guessable or collide under
+     * concurrent checkout. (Assumes the gateway accepts alphanumeric IDs
+     * of this length; pass a shorter prefix if yours constrains length.)
      *
      * @param string $prefix Custom prefix (default: "DG")
      * @return string
      */
     public static function generateTransactionId(string $prefix = 'DG'): string
     {
-        return $prefix . date('YmdHis') . random_int(100, 999);
+        return $prefix . date('YmdHis') . bin2hex(random_bytes(8));
     }
 
     /**
@@ -525,7 +710,9 @@ class DgePay
             CURLOPT_HTTPHEADER     => $headers,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_TIMEOUT        => 30,
+            CURLOPT_CONNECTTIMEOUT => 10,
             CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
         ]);
 
         $response = curl_exec($ch);
@@ -540,6 +727,93 @@ class DgePay
         curl_close($ch);
 
         return ['http_code' => $httpCode, 'body' => $response];
+    }
+
+    /**
+     * Validate initiatePayment() input. Returns an error message or null.
+     */
+    protected function validateInitiateData(array $paymentData): ?string
+    {
+        $amount = $paymentData['amount'] ?? null;
+        if (! is_numeric($amount) || ! is_finite((float) $amount) || (float) $amount <= 0) {
+            return 'DGePay: a positive numeric amount is required.';
+        }
+
+        $orderId = $paymentData['orderId'] ?? null;
+        if ((! is_string($orderId) && ! is_int($orderId)) || trim((string) $orderId) === ''
+            || preg_match('/\s/', (string) $orderId) === 1) {
+            return 'DGePay: a non-empty orderId without whitespace is required.';
+        }
+
+        $redirectUrl = $paymentData['redirectUrl'] ?? null;
+        if (! is_string($redirectUrl) || trim($redirectUrl) === '') {
+            return 'DGePay: redirectUrl is required.';
+        }
+        $parts = parse_url(trim($redirectUrl));
+        $scheme = $parts['scheme'] ?? '';
+        $host   = $parts['host'] ?? '';
+        $isLocalhost = in_array(strtolower($host), ['localhost', '127.0.0.1', '::1'], true);
+        if ($parts === false || $host === '' || ($scheme !== 'https' && ! ($scheme === 'http' && $isLocalhost))) {
+            return 'DGePay: redirectUrl must be a valid https URL (http allowed only for localhost).';
+        }
+
+        if (isset($paymentData['meta_data']) && ! is_array($paymentData['meta_data'])) {
+            return 'DGePay: meta_data must be an array when provided.';
+        }
+
+        return null;
+    }
+
+    /**
+     * Convert an amount to integer minor units (paisa), or null if not numeric.
+     * String amounts are parsed decimally to avoid float representation error.
+     */
+    protected static function toMinorUnits(mixed $amount): ?int
+    {
+        if (is_int($amount)) {
+            return $amount * 100;
+        }
+        if (is_float($amount)) {
+            return is_finite($amount) ? (int) round($amount * 100) : null;
+        }
+        if (is_string($amount) && is_numeric(trim($amount))) {
+            $amount = trim($amount);
+            if (preg_match('/^([+-]?)(\d+)(?:\.(\d+))?$/', $amount, $m) === 1) {
+                $fraction = str_pad(substr($m[3] ?? '', 0, 3), 3, '0');
+                $minor    = (int) $m[2] * 100 + (int) substr($fraction, 0, 2);
+                if ((int) $fraction[2] >= 5) {
+                    $minor++;
+                }
+                return $m[1] === '-' ? -$minor : $minor;
+            }
+            return (int) round(((float) $amount) * 100);
+        }
+        return null;
+    }
+
+    protected static function scalarToString(mixed $value): string
+    {
+        return is_scalar($value) ? (string) $value : '';
+    }
+
+    /**
+     * Normalize a gateway error payload to a string message.
+     * Handles error as string, error as list, and message as string.
+     */
+    protected function extractErrorMessage(array $data, string $fallback): string
+    {
+        $error = $data['error'] ?? null;
+        if (is_string($error) && $error !== '') {
+            return $error;
+        }
+        if (is_array($error) && isset($error[0]) && is_string($error[0]) && $error[0] !== '') {
+            return $error[0];
+        }
+        $message = $data['message'] ?? null;
+        if (is_string($message) && $message !== '') {
+            return $message;
+        }
+        return $fallback;
     }
 
     /**
