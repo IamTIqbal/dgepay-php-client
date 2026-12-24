@@ -20,7 +20,9 @@ class DgePayServiceProvider extends ServiceProvider
         $this->mergeConfigFrom(__DIR__ . '/../../config/dgepay.php', 'dgepay');
 
         $this->app->singleton(DgePay::class, function ($app) {
-            $dgepay = new DgePay(config('dgepay'));
+            // Null/missing env values are rejected by the constructor with a
+            // clear InvalidArgumentException naming the missing keys.
+            $dgepay = new DgePay(config('dgepay') ?? []);
 
             // Wire up Laravel's logger
             $dgepay->setLogger(function (string $level, string $message, array $context) {
@@ -31,6 +33,11 @@ class DgePayServiceProvider extends ServiceProvider
         });
 
         $this->app->alias(DgePay::class, 'dgepay');
+    }
+
+    public function provides(): array
+    {
+        return [DgePay::class, 'dgepay'];
     }
 
     public function boot(): void
