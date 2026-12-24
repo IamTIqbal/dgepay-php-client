@@ -27,15 +27,16 @@ $dgepay = new DgePay([
     'base_url'       => 'https://apiv2.dgepay.net/dipon/v3',
 ]);
 
-// Optional: Set a logger
+// Optional: Set a logger. Log to a file/error_log, never echo log context
+// to the browser — it may contain diagnostic detail.
 $dgepay->setLogger(function (string $level, string $message, array $context) {
-    echo "[{$level}] {$message}: " . json_encode($context) . "\n";
+    error_log("[{$level}] {$message}: " . json_encode($context));
 });
 
 // ─────────────────────────────────────────────────
 // Step 1: Initiate a Payment
 // ─────────────────────────────────────────────────
-$orderId = DgePay::generateTransactionId(); // e.g. "DG20260317112339128"
+$orderId = DgePay::generateTransactionId(); // e.g. "DG20260317112339a1b2c3d4e5f60718"
 
 $result = $dgepay->initiatePayment([
     'amount'      => 100.00,
@@ -58,5 +59,5 @@ if ($result['success']) {
     header('Location: ' . $result['payment_url']);
     exit;
 } else {
-    echo "Payment initiation failed: " . $result['message'];
+    echo 'Payment initiation failed: ' . htmlspecialchars((string) $result['message'], ENT_QUOTES);
 }

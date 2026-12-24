@@ -30,19 +30,33 @@ class PaymentController extends Controller
      */
     public function initiate(Request $request)
     {
+        // SECURITY: never accept the amount from the customer — for a
+        // fixed-price product they would simply set their own price.
+        // The client sends only WHICH plan/product; the price comes from
+        // your server-side catalogue. (For genuinely variable amounts,
+        // e.g. donations, validate min/max and still store the amount
+        // server-side before redirecting.)
         $request->validate([
-            'amount'      => 'required|numeric|min:1',
-            'description' => 'required|string|max:255',
+            'plan' => 'required|string|in:pro_monthly,pro_yearly',
         ]);
 
-        $user    = $request->user();
+        $plans = [
+            'pro_monthly' => ['amount' => 499.00, 'description' => 'Pro Plan - 1 Month'],
+            'pro_yearly'  => ['amount' => 2499.00, 'description' => 'Pro Plan - 1 Year'],
+        ];
+        $plan = $plans[$request->input('plan')];
+
+        // Route must be behind auth middleware; fail closed if it isn't.
+        $user = $request->user();
+        abort_if($user === null, 401);
+
         $orderId = DgePay::generateTransactionId();
 
         // Save pending payment to database
         DB::table('payments')->insert([
             'user_id'    => $user->id,
             'order_id'   => $orderId,
-            'amount'     => $request->amount,
+            'amount'     => $plan['amount'],
             'status'     => 'pending',
             'created_at' => now(),
             'updated_at' => now(),
@@ -50,8 +64,8 @@ class PaymentController extends Controller
 
         // Initiate DGePay payment
         $result = $this->dgepay->initiatePayment([
-            'amount'                => $request->amount,
-            'description'           => $request->description,
+            'amount'                => $plan['amount'],
+            'description'           => $plan['description'],
             'orderId'               => $orderId,
             'redirectUrl'           => route('payment.callback'),
             'unique_user_reference' => (string) $user->id,
@@ -77,16 +91,18 @@ class PaymentController extends Controller
      * DGePay redirects here after payment.
      *
      * SECURITY: The callback arrives via the customer's browser and cannot be
-     * trusted on its own. A payment is only marked completed after DGePay's API
-     * (getTransactionStatus) confirms a successful status for this order at the
-     * amount we stored. Only the verified server data is recorded.
+     * trusted on its own (plain params are forgeable; is_success is
+     * unauthenticated). A payment is only marked completed after
+     * verifyPayment() confirms with DGePay's API a successful status for
+     * this order at the amount we stored. Only verified server data is
+     * recorded.
      */
     public function callback(Request $request)
     {
         $callbackParams = $request->query();
 
         // Decrypt the encrypted callback data
-        if ($request->has('data')) {
+        if (is_string($request->query('data'))) {
             // CRITICAL: Restore '+' characters that PHP converted to spaces
             $rawData   = str_replace(' ', '+', $request->query('data'));
             $decrypted = $this->dgepay->decryptCallbackData($rawData);
@@ -99,7 +115,12 @@ class PaymentController extends Controller
         // Parse the callback result
         $result = $this->dgepay->parseCallbackResult($callbackParams);
 
-        Log::warning('DGePay callback', $result);
+        // Log only identifiers, never the full (unauthenticated) callback.
+        Log::warning('DGePay callback', [
+            'unique_txn_id' => $result['unique_txn_id'],
+            'is_success'    => $result['is_success'],
+            'is_cancelled'  => $result['is_cancelled'],
+        ]);
 
         if (! $result['is_success']) {
             // The callback is unverified, so it must not change the order on its own either.
@@ -109,6 +130,7 @@ class PaymentController extends Controller
                 $statusCheck = $this->dgepay->getTransactionStatus($result['unique_txn_id']);
 
                 if (($statusCheck['success'] ?? false) === true
+                    && (string) ($statusCheck['data']['unique_txn_id'] ?? '') === (string) $result['unique_txn_id']
                     && DgePay::isCancelledStatus((string) ($statusCheck['data']['status_code'] ?? ''))) {
                     DB::table('payments')
                         ->where('order_id', $result['unique_txn_id'])
@@ -138,42 +160,25 @@ class PaymentController extends Controller
 
         $orderId = $payment->order_id;
 
-        // Verify server-to-server with DGePay. Never credit based on the callback alone.
-        $statusCheck = $this->dgepay->getTransactionStatus($orderId);
+        // Verify server-to-server with DGePay. Never credit based on the
+        // callback alone. verifyPayment() requires a success status, a
+        // matching unique_txn_id, and an amount equal to what we stored
+        // (compared in paisa).
+        $verification = $this->dgepay->verifyPayment($orderId, $payment->amount);
 
-        if (($statusCheck['success'] ?? false) !== true || ! is_array($statusCheck['data'] ?? null)) {
-            // Could not verify (network/API error). The customer may have paid, so hold for review.
-            return $this->rejectUnverifiedPayment($orderId, 'pending_review', 'Status check failed', [
-                'message' => $statusCheck['message'] ?? null,
+        if (! $verification['verified']) {
+            // Only a confirmed cancellation is final; anything else (gateway
+            // error, amount mismatch, still processing) is held for review so
+            // a genuine payment can still be credited later.
+            $verifiedStatus = (string) ($verification['data']['status_code'] ?? '');
+            $status = DgePay::isCancelledStatus($verifiedStatus) ? 'cancelled' : 'pending_review';
+
+            return $this->rejectUnverifiedPayment($orderId, $status, 'Verification failed: ' . $verification['reason'], [
+                'status_code' => $verification['data']['status_code'] ?? null,
             ]);
         }
 
-        $verified = $statusCheck['data'];
-
-        if (! DgePay::isSuccessStatus((string) ($verified['status_code'] ?? ''))) {
-            // Only a confirmed cancellation is final; any other status (e.g. still processing) needs review.
-            $status = DgePay::isCancelledStatus((string) ($verified['status_code'] ?? '')) ? 'cancelled' : 'pending_review';
-
-            return $this->rejectUnverifiedPayment($orderId, $status, 'DGePay did not confirm success', [
-                'status_code' => $verified['status_code'] ?? null,
-                'message'     => $verified['message'] ?? null,
-            ]);
-        }
-
-        if ((string) ($verified['unique_txn_id'] ?? '') !== (string) $orderId) {
-            return $this->rejectUnverifiedPayment($orderId, 'pending_review', 'Verified unique_txn_id mismatch', [
-                'verified_unique_txn_id' => $verified['unique_txn_id'] ?? null,
-            ]);
-        }
-
-        // Compare the verified amount with what we stored for this order (in paisa, to avoid float issues).
-        if (! is_numeric($verified['amount'] ?? null)
-            || $this->toMinorUnits($verified['amount']) !== $this->toMinorUnits($payment->amount)) {
-            return $this->rejectUnverifiedPayment($orderId, 'pending_review', 'Verified amount mismatch', [
-                'expected_amount' => $payment->amount,
-                'verified_amount' => $verified['amount'] ?? null,
-            ]);
-        }
+        $verified = $verification['data'];
 
         $trxId = (string) ($verified['txn_number'] ?? '');
 
@@ -186,7 +191,7 @@ class PaymentController extends Controller
                 'status'     => 'completed',
                 'trx_id'     => $trxId,
                 'gateway'    => (string) ($verified['payment_method'] ?? ''),
-                'amount'     => $verified['amount'],
+                // Keep the stored amount; it was already proven equal.
                 'updated_at' => now(),
             ]);
 
@@ -217,25 +222,29 @@ class PaymentController extends Controller
     }
 
     /**
-     * Convert a taka amount to integer paisa for exact comparison.
-     */
-    protected function toMinorUnits(mixed $amount): int
-    {
-        return (int) round(((float) $amount) * 100);
-    }
-
-    /**
      * GET /payment/status/{orderId}
      *
      * Manually check a payment's status with DGePay.
      */
-    public function checkStatus(string $orderId)
+    public function checkStatus(Request $request, string $orderId)
     {
+        // SECURITY: require authentication AND ownership. Without this,
+        // anyone who guesses an order id can read other customers' payment
+        // details (IDOR). Route must also be behind auth middleware.
+        $user = $request->user();
+        abort_if($user === null, 401);
+
+        $payment = DB::table('payments')
+            ->where('order_id', $orderId)
+            ->where('user_id', $user->id)
+            ->first();
+        abort_if($payment === null, 404);
+
         $result = $this->dgepay->getTransactionStatus($orderId);
 
         if ($result['success']) {
             return response()->json([
-                'status'         => DgePay::isSuccessStatus($result['data']['status_code'] ?? '') ? 'success' : 'other',
+                'status'         => DgePay::isSuccessStatus((string) ($result['data']['status_code'] ?? '')) ? 'success' : 'other',
                 'message'        => $result['data']['message'] ?? '',
                 'txn_number'     => $result['data']['txn_number'] ?? '',
                 'payment_method' => $result['data']['payment_method'] ?? '',

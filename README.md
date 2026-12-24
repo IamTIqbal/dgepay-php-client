@@ -6,9 +6,9 @@ This project is not affiliated with or endorsed by DGePay or Bangladesh Bank.
 
 > **Developer:** [Tamim Iqbal](https://tamimiqbal.com) — IT Manager & AI Developer
 
-A complete PHP SDK for the **DGePay Payment Gateway API** (Bangladesh). Supports **bKash**, **Nagad**, and other MFS (Mobile Financial Service) providers through the DGePay payment aggregator.
+A PHP SDK for the **DGePay Payment Gateway API** (Bangladesh). Supports **bKash**, **Nagad**, and other MFS (Mobile Financial Service) providers through the DGePay payment aggregator.
 
-Built from real-world production integration, with all the undocumented gotchas already handled.
+Built from a real-world production integration, including the callback-verification flow needed to credit orders safely (see [Security Notes](#security-notes)).
 
 [![PHP Version](https://img.shields.io/badge/PHP-8.1%2B-blue)](https://php.net)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -39,13 +39,13 @@ Built from real-world production integration, with all the undocumented gotchas 
 
 ## Features
 
-- **Complete API coverage** — Authentication, payment initiation, callback handling, and transaction status checks
+- **Core API coverage** — Authentication, payment initiation, callback handling, transaction status checks, and server-to-server payment verification (`verifyPayment()`)
 - **AES-128-ECB encryption** — Automatic payload encryption/decryption as required by DGePay
 - **HMAC-SHA256 signatures** — Correct signature generation matching DGePay API documentation v1.9
 - **Callback decryption** — Handles encrypted callback data with base64 `+` character fix
 - **Laravel integration** — Service provider, facade, and config publishing out of the box
 - **Framework-agnostic** — Works with any PHP 8.1+ project (uses cURL internally)
-- **Production-tested** — Built from a live integration, with all edge cases and undocumented behaviors handled
+- **Verify-before-credit helper** — `verifyPayment()` checks status + transaction ID + amount server-to-server, with unit tests, so callback handlers don't hand-roll the checks
 
 ---
 
@@ -68,10 +68,12 @@ composer require tamimiqbal/dgepay-php
 
 ### Manual Installation
 
-Clone or download the repository, then include the autoloader:
+Clone or download the repository, then include the SDK class file
+(Composer is recommended; the Laravel provider/facade additionally need
+`illuminate/support`, which a Laravel app already provides):
 
 ```php
-require_once 'path/to/dgepay-api/src/DgePay.php';
+require_once 'path/to/dgepay-php-client/src/DgePay.php';
 ```
 
 ---
@@ -89,7 +91,7 @@ $dgepay = new DgePay([
 ]);
 
 // Create a payment
-$orderId = DgePay::generateTransactionId(); // "DG20260317112339128"
+$orderId = DgePay::generateTransactionId(); // "DG20260317112339a1b2c3d4e5f60718"
 
 $result = $dgepay->initiatePayment([
     'amount'      => 2499.00,
@@ -111,7 +113,7 @@ if ($result['success']) {
 
 ### Auto-Discovery
 
-If you're using Laravel 5.5+, the service provider and facade are auto-discovered.
+On Laravel versions that support package auto-discovery and run on PHP 8.1+ (Laravel 9+), the service provider and facade are auto-discovered.
 
 ### Manual Registration
 
@@ -226,7 +228,7 @@ $result = $dgepay->initiatePayment([
 [
     'success'        => true,
     'payment_url'    => 'https://checkout.dgepay.net/payment-methods?data=...',
-    'transaction_id' => 'DG20260317112339128',
+    'transaction_id' => 'DG20260317112339a1b2c3d4e5f60718',
 ]
 ```
 
@@ -252,13 +254,17 @@ https://yoursite.com/callback?data=<AES-encrypted-base64>
 ⚠️ **CRITICAL**: PHP converts `+` to spaces in query strings. You MUST fix this before decryption.
 
 ```php
-// Step 1: Get and fix the raw data
-$rawData = str_replace(' ', '+', $_GET['data']);
+// Step 1: Get and fix the raw data (plain params are also possible —
+// they are forgeable, so they may only locate the transaction, never
+// prove payment; see Step 4)
+$rawData = isset($_GET['data']) && is_string($_GET['data'])
+    ? str_replace(' ', '+', $_GET['data'])
+    : null;
 
-// Step 2: Decrypt
-$decrypted = $dgepay->decryptCallbackData($rawData);
+// Step 2: Decrypt (if encrypted data was sent)
+$decrypted = $rawData !== null ? $dgepay->decryptCallbackData($rawData) : null;
 
-// Step 3: Parse the result
+// Step 3: Parse the result. WARNING: is_success is UNAUTHENTICATED.
 $result = $dgepay->parseCallbackResult($decrypted ?? $_GET);
 
 if ($result['is_success']) {
@@ -266,26 +272,25 @@ if ($result['is_success']) {
     $orderId      = $result['unique_txn_id'];
     $storedAmount = $order->amount; // the amount YOU saved for $orderId when initiating
 
-    // Step 4 (REQUIRED): Verify server-to-server with DGePay
-    $status   = $dgepay->getTransactionStatus($orderId);
-    $verified = $status['data'] ?? [];
+    // Step 4 (REQUIRED): Verify server-to-server with DGePay.
+    // verifyPayment() requires a success status, a matching
+    // unique_txn_id, and an amount equal to $storedAmount (in paisa).
+    $verification = $dgepay->verifyPayment($orderId, $storedAmount);
 
-    $isVerified = ($status['success'] ?? false) === true
-        && DgePay::isSuccessStatus((string) ($verified['status_code'] ?? ''))
-        && (string) ($verified['unique_txn_id'] ?? '') === (string) $orderId
-        && is_numeric($verified['amount'] ?? null)
-        && (int) round($verified['amount'] * 100) === (int) round($storedAmount * 100);
-
-    if ($isVerified) {
+    if ($verification['verified']) {
         // Activate the order using ONLY verified data:
+        $verified  = $verification['data'];
         $txnNumber = $verified['txn_number'] ?? '';     // DGePay txn number
         $method    = $verified['payment_method'] ?? ''; // "bKash", "Nagad", etc.
     } else {
-        // Do NOT activate. Mark for review, log, and ask the customer to contact support.
+        // Do NOT activate. $verification['reason'] says why (gateway_error,
+        // status_not_success, txn_mismatch, amount_mismatch, ...).
+        // Mark for review, log, and ask the customer to contact support.
     }
 } elseif ($result['is_cancelled']) {
     // User cancelled. This is also unverified: only close the order if
-    // getTransactionStatus() confirms DgePay::isCancelledStatus().
+    // getTransactionStatus() confirms DgePay::isCancelledStatus() for
+    // this unique_txn_id.
 } else {
     // Payment not completed. Leave the order pending and reconcile via getTransactionStatus().
 }
@@ -297,7 +302,7 @@ if ($result['is_success']) {
 [
     'status_code'            => 3,                           // 3 = success, 8 = cancelled
     'customer_token'         => null,
-    'unique_txn_id'          => 'DG20260317112339128',       // Your order ID
+    'unique_txn_id'          => 'DG20260317112339a1b2c3d4e5f60718',       // Your order ID
     'payment_method'         => 'bKash',
     'txn_number'             => '46629357',                  // DGePay txn number
     'third_party_txn_number' => 'TR0011ITaWLiz1773746629790', // MFS provider txn
@@ -317,8 +322,13 @@ if ($result['is_success']) {
 
 ### Check Transaction Status
 
+> To credit an order after a callback, prefer `verifyPayment()` (see
+> [Handle Callback](#handle-callback)) — it runs the status, ID, and
+> amount checks for you. Use `getTransactionStatus()` directly for
+> reconciliation/admin tooling.
+
 ```php
-$result = $dgepay->getTransactionStatus('DG20260317112339128');
+$result = $dgepay->getTransactionStatus('DG20260317112339a1b2c3d4e5f60718');
 
 if ($result['success']) {
     $data = $result['data'];
@@ -338,8 +348,8 @@ if ($result['success']) {
 #### Generate Transaction ID
 
 ```php
-$txnId = DgePay::generateTransactionId();        // "DG20260317112339128"
-$txnId = DgePay::generateTransactionId('PAY');    // "PAY20260317112339128"
+$txnId = DgePay::generateTransactionId();        // "DG20260317112339a1b2c3d4e5f60718"
+$txnId = DgePay::generateTransactionId('PAY');    // "PAY20260317112339a1b2c3d4e5f60718"
 ```
 
 #### Status Constants
@@ -507,9 +517,11 @@ DGePay's JavaScript SDK references endpoints like `/payment/initiate` which retu
 
 ## Security Notes
 
-- **Always verify callbacks server-side** — The callback reaches you through the customer's browser, so `parseCallbackResult()` can't prove a payment happened. Before activating an order, call `getTransactionStatus()` and require: `success === true`, `DgePay::isSuccessStatus()` on the returned `status_code`, a matching `unique_txn_id`, and an `amount` equal to what you stored for that order. Record only the verified response data. If any check fails, don't activate the order.
+- **Always verify callbacks server-side** — The callback reaches you through the customer's browser, so `parseCallbackResult()` can't prove a payment happened (`is_success` is unauthenticated and plain callbacks are forgeable). Before activating an order, call `verifyPayment($uniqueTxnId, $storedAmount)` and only proceed when it returns `'verified' => true`; it requires a success status, a matching `unique_txn_id`, and an amount equal to what you stored. Record only the verified response data. If verification fails, don't activate the order.
 - **AES-128-ECB limitation** — ECB mode doesn't use an IV and identical plaintext blocks produce identical ciphertext. This is DGePay's requirement, not a choice. Don't reuse this pattern in your own systems.
 - **Protect your credentials** — Never commit `client_id`, `client_secret`, or `client_api_key` to version control. Use environment variables.
+- **HTTPS only** — `base_url` must be an `https://` URL (enforced), since credentials are sent to it. Keep any status-check endpoint you expose behind authentication + an ownership check.
+- **Signature limitation** — The gateway-mandated signature format formats numbers to one decimal place, so it does not bind amounts below 0.1 BDT. Don't rely on the signature for amount integrity; `verifyPayment()`'s amount check is the control.
 
 ---
 
@@ -525,12 +537,14 @@ composer install
 
 Tests cover:
 
-- Signature generation (verified against official documentation example)
+- `verifyPayment()` — verified success, status failure, amount mismatch (incl. by one paisa), transaction-ID mismatch, gateway/malformed-response errors, currency checks (fake HTTP transport, fully offline)
+- Input validation — null/whitespace config, non-HTTPS `base_url`, invalid amount/redirect/order inputs rejected before any HTTP call
+- Signature generation determinism and pinned canonicalization (known-answer test derived from the documented algorithm; there is currently no official gateway test vector in this repo)
 - Numeric string handling (phone numbers not converted to floats)
 - Integer/float normalization
-- Callback parsing (success, cancelled, plain query params, empty)
+- Callback parsing (success, cancelled, plain query params, empty, malformed input)
 - AES encryption/decryption roundtrip
-- Transaction ID generation
+- Transaction ID generation (format + uniqueness)
 - Status code constants
 
 ---
@@ -538,7 +552,7 @@ Tests cover:
 ## Project Structure
 
 ```
-dgepay-api/
+dgepay-php-client/
 ├── src/
 │   ├── DgePay.php                      # Main SDK class
 │   └── Laravel/
@@ -554,9 +568,15 @@ dgepay-api/
 │   └── laravel-controller.php          # Laravel: complete controller example
 ├── tests/
 │   ├── SignatureTest.php               # Signature generation tests
-│   └── CallbackTest.php                # Callback handling tests
+│   ├── CallbackTest.php                # Callback handling tests
+│   ├── VerifyPaymentTest.php           # verifyPayment() tests (fake transport)
+│   ├── ValidationTest.php              # Input validation tests
+│   └── FakeTransportDgePay.php         # Offline HTTP fake for tests
+├── .github/workflows/tests.yml         # CI (PHP 8.1–8.4)
 ├── composer.json
 ├── phpunit.xml
+├── CHANGELOG.md
+├── SECURITY.md
 ├── LICENSE
 ├── .gitignore
 └── README.md
@@ -585,4 +605,4 @@ This project is licensed under the MIT License — see the [LICENSE](LICENSE) fi
 - **Developer:** [Tamim Iqbal](https://tamimiqbal.com) — IT Manager & AI Developer
 - **Website:** [tamimiqbal.com](https://tamimiqbal.com)
 - **DGePay API Documentation:** v1.9
-- Built with real-world production testing against DGePay's live API
+- Built from a real-world production integration with DGePay's live API
