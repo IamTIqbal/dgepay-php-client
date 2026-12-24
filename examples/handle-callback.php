@@ -12,8 +12,13 @@
  * CRITICAL: PHP's query string parsing converts '+' to spaces.
  * You must restore '+' before decryption.
  *
- * SECURITY: Never trust the callback on its own. Always confirm it with
- * getTransactionStatus() (status AND amount) before crediting an order.
+ * SECURITY: The callback arrives through the customer's browser and is
+ * UNAUTHENTICATED — `is_success` from parseCallbackResult() proves nothing,
+ * and plain (non-encrypted) query params can be forged by anyone. Never
+ * credit an order from callback parameters. Always confirm with
+ * verifyPayment() (server-to-server status + txn id + amount) first, as
+ * shown below. The plain-$_GET fallback is only used to LOCATE the
+ * transaction id; verification is what authorizes crediting.
  */
 
 require_once __DIR__ . '/../vendor/autoload.php';
@@ -27,12 +32,12 @@ $dgepay = new DgePay([
 ]);
 
 // ─────────────────────────────────────────────────
-// Step 2: Handle the Callback
+// Handle the Callback
 // ─────────────────────────────────────────────────
 
 $callbackParams = $_GET;
 
-if (isset($_GET['data'])) {
+if (isset($_GET['data']) && is_string($_GET['data'])) {
     // CRITICAL: Restore '+' characters that PHP converted to spaces
     $rawData = str_replace(' ', '+', $_GET['data']);
 
@@ -41,9 +46,11 @@ if (isset($_GET['data'])) {
     if ($decrypted !== null) {
         $callbackParams = $decrypted;
     }
+    // If decryption fails we fall back to plain params ONLY to find the
+    // transaction id. Nothing below trusts them: verifyPayment() decides.
 }
 
-// Parse the result
+// Parse the result (unauthenticated — see warning above)
 $result = $dgepay->parseCallbackResult($callbackParams);
 
 if ($result['is_success']) {
@@ -52,20 +59,20 @@ if ($result['is_success']) {
 
     // Load the amount YOU stored for this order when initiating the payment:
     //   SELECT amount FROM payments WHERE order_id = ? AND status = 'pending'
-    $storedAmount = 100.00; // placeholder: replace with your DB lookup
+    // This placeholder fails closed on purpose: replace it with your lookup
+    // before using this example. Never take the amount from the callback.
+    $storedAmount = null; // TODO: replace with your DB lookup
+    if ($storedAmount === null) {
+        throw new RuntimeException('Replace $storedAmount with the amount stored for this order.');
+    }
 
-    // REQUIRED: verify server-to-server with DGePay before crediting anything
-    $statusCheck = $dgepay->getTransactionStatus($orderId);
-    $verified    = is_array($statusCheck['data'] ?? null) ? $statusCheck['data'] : [];
+    // REQUIRED: verify server-to-server with DGePay before crediting anything.
+    // Checks success status + unique_txn_id + amount (in paisa) for you.
+    $verification = $dgepay->verifyPayment($orderId, $storedAmount);
 
-    $isVerified = ($statusCheck['success'] ?? false) === true
-        && DgePay::isSuccessStatus((string) ($verified['status_code'] ?? ''))
-        && (string) ($verified['unique_txn_id'] ?? '') === (string) $orderId
-        && is_numeric($verified['amount'] ?? null)
-        && (int) round((float) $verified['amount'] * 100) === (int) round((float) $storedAmount * 100);
-
-    if ($isVerified) {
+    if ($verification['verified']) {
         // Use ONLY the verified server data, never the callback params
+        $verified  = $verification['data'];
         $txnNumber = (string) ($verified['txn_number'] ?? '');     // DGePay transaction number
         $method    = (string) ($verified['payment_method'] ?? ''); // "bKash", "Nagad", etc.
 
@@ -74,22 +81,17 @@ if ($result['is_success']) {
         echo 'Payment successful! Transaction: ' . htmlspecialchars($txnNumber, ENT_QUOTES)
             . ', Method: ' . htmlspecialchars($method, ENT_QUOTES);
     } else {
-        // Never mark completed here. Hold for review and log the details:
+        // Never mark completed here. Hold for review and log the reason:
         //   UPDATE payments SET status = 'pending_review' WHERE order_id = ? AND status = 'pending'
-        error_log('DGePay verification failed for order ' . $orderId . ': ' . json_encode([
-            'success'       => $statusCheck['success'] ?? null,
-            'message'       => $statusCheck['message'] ?? $verified['message'] ?? null,
-            'status_code'   => $verified['status_code'] ?? null,
-            'unique_txn_id' => $verified['unique_txn_id'] ?? null,
-            'amount'        => $verified['amount'] ?? null,
-        ]));
+        error_log('DGePay verification failed for order ' . $orderId . ': ' . $verification['reason']);
         echo "We couldn't confirm your payment. Please contact support with your order ID: "
             . htmlspecialchars($orderId, ENT_QUOTES);
     }
 
 } elseif ($result['is_cancelled']) {
     // The callback says cancelled, but it is unverified too. Only close the order if
-    // getTransactionStatus() confirms DgePay::isCancelledStatus(); otherwise leave it pending.
+    // getTransactionStatus() confirms DgePay::isCancelledStatus() for this txn id;
+    // otherwise leave it pending.
     //   UPDATE payments SET status = 'cancelled' WHERE order_id = ? AND status = 'pending'
     echo "Payment was cancelled.";
 
