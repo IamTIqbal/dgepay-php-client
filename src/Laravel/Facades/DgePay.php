@@ -16,6 +16,8 @@ use Illuminate\Support\Facades\Facade;
  * @method static array authenticate()
  * @method static array initiatePayment(array $paymentData)
  * @method static array getTransactionStatus(string $uniqueTxnId)
+ * @method static array verifyPayment(string $uniqueTxnId, float|int|string $expectedAmount, ?string $expectedCurrency = null)
+ * @method static \DgePay\DgePay setLogger(callable $logger)
  * @method static array|null decryptCallbackData(string $encryptedData)
  * @method static array parseCallbackResult(array $params)
  * @method static string generateSignature(array $data)
