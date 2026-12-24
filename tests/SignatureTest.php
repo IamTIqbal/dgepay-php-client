@@ -21,7 +21,7 @@ class SignatureTest extends TestCase
         $this->dgepay = new DgePay([
             'client_id'      => 'test_client_id',
             'client_secret'  => 'test_secret_16ch',  // must be 16 chars for AES-128
-            'client_api_key' => 'b0a5941bfdf4f2fb724a6382de52f44',
+            'client_api_key' => 'test_api_key_for_unit_tests', // obviously-fake test key
         ]);
     }
 
@@ -82,13 +82,37 @@ class SignatureTest extends TestCase
      */
     public function testNumericStringsNotConvertedToFloats(): void
     {
-        $data1 = ['phone' => '+8801712345678'];
-        $data2 = ['phone' => '+8801712345678'];
+        // A phone-like string must sign as-is (keeping the leading '+'),
+        // not as a float-formatted number.
+        $stringSig = $this->dgepay->generateSignature(['phone' => '+8801712345678']);
+        $numberSig = $this->dgepay->generateSignature(['phone' => 8801712345678]);
 
-        $sig1 = $this->dgepay->generateSignature($data1);
-        $sig2 = $this->dgepay->generateSignature($data2);
+        $this->assertNotEquals($stringSig, $numberSig);
 
-        $this->assertEquals($sig1, $sig2, 'Numeric strings should produce consistent signatures');
+        // Known-answer: canonical string is "phone+8801712345678" exactly.
+        $expected = base64_encode(hash_hmac('sha256', 'phone+8801712345678', 'test_api_key_for_unit_tests', true));
+        $this->assertEquals($expected, $stringSig);
+    }
+
+    public function testSignatureKnownAnswerCanonicalization(): void
+    {
+        // Pins the exact canonicalization (sorted keys, 1-decimal numbers,
+        // null -> "null", stripped characters) so a refactor cannot change
+        // signing behaviour silently. This is a self-derived vector, NOT a
+        // gateway documentation example; replace/augment it if DGePay
+        // publishes an official test vector.
+        $data = [
+            'unique_txn_id' => 'ORDER123',
+            'amount'        => 100,
+            'note'          => 'Test payment',
+            'customer_token' => null,
+        ];
+        // Sorted: amount, customer_token, note, unique_txn_id.
+        // Concatenated then stripped of {}": , -> spaces removed from note.
+        $canonical = 'amount100.0customer_tokennullnoteTestpaymentunique_txn_idORDER123';
+        $expected  = base64_encode(hash_hmac('sha256', $canonical, 'test_api_key_for_unit_tests', true));
+
+        $this->assertEquals($expected, $this->dgepay->generateSignature($data));
     }
 
     /**
@@ -110,13 +134,22 @@ class SignatureTest extends TestCase
         $txnId = DgePay::generateTransactionId();
 
         $this->assertStringStartsWith('DG', $txnId);
-        $this->assertMatchesRegularExpression('/^DG\d{14}\d{3}$/', $txnId);
+        $this->assertMatchesRegularExpression('/^DG\d{14}[0-9a-f]{16}$/', $txnId);
     }
 
     public function testCustomTransactionIdPrefix(): void
     {
         $txnId = DgePay::generateTransactionId('PAY');
         $this->assertStringStartsWith('PAY', $txnId);
+    }
+
+    public function testTransactionIdsAreUnique(): void
+    {
+        $ids = [];
+        for ($i = 0; $i < 200; $i++) {
+            $ids[] = DgePay::generateTransactionId();
+        }
+        $this->assertCount(200, array_unique($ids));
     }
 
     public function testStatusConstants(): void
